@@ -1,0 +1,1153 @@
+#!/usr/bin/python3
+"""Jarvis: say "hey Claude", ask out loud, hear Claude Code answer.
+
+    jarvis daemon          run the assistant (the systemd unit runs this)
+    jarvis listen          start listening now, as if the wake word was heard
+    jarvis stop            stop speaking and interrupt the current turn
+    jarvis toggle          listen when idle, stop otherwise (for a keybinding)
+    jarvis ask TEXT...     send typed text to Claude, the reply is spoken
+    jarvis say TEXT...     speak text without asking Claude
+    jarvis new             start a new Claude conversation
+    jarvis mute|unmute|toggle-mute
+                           turn the wake word off or on (the mic is released)
+    jarvis status          print the daemon's state as JSON
+    jarvis train [--reset] teach it how you say "hey Claude" (interactive)
+    jarvis open            continue Jarvis's conversation in this terminal (a fork)
+
+The control commands use only the standard library and talk to the daemon over
+$XDG_RUNTIME_DIR/houss-jarvis/control.sock. `daemon` re-executes itself inside
+the virtualenv that install.sh builds.
+"""
+
+import json
+import os
+import socket
+import sys
+import time
+
+APP = "houss-jarvis"
+HERE = os.path.dirname(os.path.realpath(__file__))
+RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", APP)
+CONTROL_SOCK = os.path.join(RUNTIME_DIR, "control.sock")
+STATE_FILE = os.path.join(RUNTIME_DIR, "state.json")
+DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), APP)
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), APP)
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), APP)
+VENV_PYTHON = os.path.join(DATA_DIR, "venv", "bin", "python")
+MODELS_DIR = os.path.join(DATA_DIR, "models")
+SESSION_FILE = os.path.join(STATE_DIR, "session-id")
+
+CONTROL_COMMANDS = {"listen", "stop", "toggle", "ask", "say", "new", "mute", "unmute", "toggle-mute", "status"}
+
+
+def load_config():
+    """The plugin's config.toml, with ~/.config/houss-jarvis/config.toml over it."""
+    import tomllib
+    with open(os.path.join(HERE, "config.toml"), "rb") as f:
+        config = tomllib.load(f)
+    user = os.path.join(CONFIG_DIR, "config.toml")
+    if os.path.exists(user):
+        with open(user, "rb") as f:
+            for section, values in tomllib.load(f).items():
+                if isinstance(values, dict):
+                    config.setdefault(section, {}).update(values)
+    return config
+
+
+# --------------------------------------------------------------------------
+# Client
+# --------------------------------------------------------------------------
+
+def open_main():
+    """Open Jarvis's conversation in Claude Code here, as the daemon runs it:
+    same working directory, config dir and ~/.config/houss-jarvis/env. It is
+    a fork, so typing here never writes into the daemon's live session."""
+    claude_cfg = load_config()["claude"]
+    try:
+        with open(SESSION_FILE) as f:
+            session = f.read().strip()
+    except OSError:
+        print("jarvis: no conversation yet", file=sys.stderr)
+        return 1
+    env = dict(os.environ)
+    try:
+        with open(os.path.join(CONFIG_DIR, "env")) as f:
+            for line in f:
+                key, sep, value = line.strip().partition("=")
+                if sep and key and not key.startswith("#"):
+                    env[key] = value
+    except OSError:
+        pass
+    if claude_cfg.get("config_dir"):
+        env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(claude_cfg["config_dir"])
+    os.chdir(os.path.expanduser(claude_cfg.get("cwd", "~")))
+    command = claude_cfg.get("command", "claude")
+    os.execvpe(command, [command, "--resume", session, "--fork-session"], env)
+
+
+def control(command, text=None, timeout=5.0):
+    request = {"command": command}
+    if text is not None:
+        request["text"] = text
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(CONTROL_SOCK)
+        s.sendall((json.dumps(request) + "\n").encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    return json.loads(buf or b"{}")
+
+
+def client_main(argv):
+    command = argv[0]
+    text = " ".join(argv[1:]).strip() or None
+    if command in ("ask", "say") and not text:
+        print(f"usage: jarvis {command} TEXT...", file=sys.stderr)
+        return 2
+    try:
+        reply = control(command, text)
+    except (FileNotFoundError, ConnectionRefusedError):
+        print("jarvis is not running (systemctl --user start houss-jarvis)", file=sys.stderr)
+        return 1
+    print(json.dumps(reply, indent=2 if command == "status" else None))
+    return 0 if reply.get("ok") else 1
+
+
+# --------------------------------------------------------------------------
+# Daemon
+# --------------------------------------------------------------------------
+
+def daemon_main():
+    if os.path.realpath(sys.prefix) != os.path.realpath(os.path.join(DATA_DIR, "venv")):
+        if not os.path.exists(VENV_PYTHON):
+            sys.exit(f"jarvis: {VENV_PYTHON} is missing; run install.sh first")
+        os.execv(VENV_PYTHON, [VENV_PYTHON, os.path.realpath(__file__), "daemon"])
+
+    import logging
+    import queue
+    import re
+    import shutil
+    import signal
+    import subprocess
+    import threading
+    import tomllib
+    import uuid
+    import wave
+    from collections import deque
+
+    import numpy as np
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    log = logging.getLogger("jarvis")
+
+    # ---- configuration -------------------------------------------------
+
+    config = load_config()
+    wake_cfg, listen_cfg, claude_cfg, voice_cfg = (config[k] for k in ("wake", "listen", "claude", "voice"))
+
+    RATE = 16000
+    CHUNK = 1280  # 80 ms, what openWakeWord expects
+    CHUNK_SECONDS = CHUNK / RATE
+
+    SOUNDS = "/opt/superwhisper/assets/sounds"
+    CHIMES = {
+        "start": os.path.join(SOUNDS, "Start.wav"),
+        "stop": os.path.join(SOUNDS, "Stop.wav"),
+        "nothing": os.path.join(SOUNDS, "noResult1.wav"),
+        "error": os.path.join(SOUNDS, "NotificationError.wav"),
+    }
+
+    def chime(name):
+        path = CHIMES.get(name)
+        if listen_cfg.get("chimes", True) and path and os.path.exists(path):
+            subprocess.Popen(["pw-play", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def notify(summary, body=""):
+        subprocess.Popen(["notify-send", "-a", "Jarvis", "-i", "audio-input-microphone", summary, body],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # ---- shared state, mirrored to state.json for the bar widget ---------
+
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    os.makedirs(STATE_DIR, exist_ok=True)
+
+    lock = threading.RLock()
+    status = {
+        "pid": os.getpid(),
+        "state": "starting",   # starting idle listening transcribing thinking speaking error
+        "muted": bool(wake_cfg.get("start_muted", False)),
+        "followUp": False,
+        "wakeWords": [],
+        "heard": "",
+        "reply": "",
+        "activity": "",
+        "error": "",
+        "sessionId": "",
+        "turns": 0,
+        "costUsd": 0.0,
+        "updatedAt": 0,
+    }
+
+    def publish(**changes):
+        with lock:
+            status.update(changes)
+            status["updatedAt"] = time.time()
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(status, f)
+            os.replace(tmp, STATE_FILE)
+
+    def get(key):
+        with lock:
+            return status[key]
+
+    # ---- text to speech ------------------------------------------------
+
+    # The language replies are spoken in: the one Superwhisper transcribed the
+    # request in. Superwhisper reports its configured language, not a detected
+    # one, so switching language in Superwhisper switches Jarvis too; anything
+    # but French (auto included) is spoken in English.
+    reply_language = {"code": "en"}
+
+    def spoken_language(code):
+        return "fr" if str(code or "").lower().startswith("fr") else "en"
+
+    class KokoroVoice:
+        """Kokoro 82M: natural prosody, about 4x faster than real time on this CPU."""
+
+        sample_rate = 24000
+
+        def __init__(self):
+            from kokoro_onnx import Kokoro
+            model = os.path.join(MODELS_DIR, "kokoro", voice_cfg.get("kokoro_model", "kokoro-v1.0.onnx"))
+            self.kokoro = Kokoro(model, os.path.join(MODELS_DIR, "kokoro", "voices-v1.0.bin"))
+            self.voice = voice_cfg.get("voice", "bm_george")
+            self.voice_fr = voice_cfg.get("voice_fr", "ff_siwis")
+            # The first letter of a Kokoro voice is its accent: a = American, b = British.
+            self.lang = voice_cfg.get("lang") or ("en-gb" if self.voice.startswith("b") else "en-us")
+            self.speed = float(voice_cfg.get("speed", 1.0))
+            self.volume = float(voice_cfg.get("volume", 1.0))
+
+        def synthesize(self, text):
+            if reply_language["code"] == "fr":
+                voice, lang = self.voice_fr, "fr-fr"
+            else:
+                voice, lang = self.voice, self.lang
+            samples, _ = self.kokoro.create(text, voice=voice, speed=self.speed, lang=lang)
+            pcm = np.clip(samples * self.volume, -1.0, 1.0)
+            yield (pcm * 32767).astype(np.int16).tobytes()
+
+    class PiperTTS:
+        def __init__(self):
+            from piper import PiperVoice, SynthesisConfig
+            path = voice_cfg.get("piper_model", "en_GB-alan-medium")
+            if not os.path.isabs(path):
+                path = os.path.join(MODELS_DIR, "voices", path + ".onnx")
+            self.voice = PiperVoice.load(path)
+            self.sample_rate = self.voice.config.sample_rate
+            self.config = SynthesisConfig(length_scale=1.0 / float(voice_cfg.get("speed", 1.0)),
+                                          volume=float(voice_cfg.get("volume", 1.0)))
+
+        def synthesize(self, text):
+            for chunk in self.voice.synthesize(text, self.config):
+                yield chunk.audio_int16_bytes
+
+    voice = KokoroVoice() if voice_cfg.get("engine", "kokoro") == "kokoro" else PiperTTS()
+    log.info("voice: %s", getattr(voice, "voice", voice_cfg.get("piper_model")))
+
+    class Speaker:
+        """Speaks queued sentences in order through one pw-play stream per reply."""
+
+        def __init__(self):
+            self.queue = queue.Queue()
+            self.generation = 0
+            self.player = None
+            self.busy = False
+            self.idle = threading.Event()
+            self.idle.set()
+            self.on_idle = None
+            threading.Thread(target=self._run, daemon=True, name="speaker").start()
+
+        def say(self, text):
+            text = text.strip()
+            if text:
+                self.idle.clear()
+                self.queue.put((self.generation, text))
+
+        def stop(self):
+            with lock:
+                self.generation += 1
+                player, self.player = self.player, None
+            while True:
+                try:
+                    self.queue.get_nowait()
+                except queue.Empty:
+                    break
+            if player:
+                player.kill()
+            self.idle.set()
+
+        @property
+        def speaking(self):
+            return not self.idle.is_set()
+
+        def _open(self):
+            rate = voice.sample_rate
+            return subprocess.Popen(["pw-play", "--raw", "--rate", str(rate), "--channels", "1",
+                                     "--format", "s16", "--media-role", "Assistant", "-"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def _close(self):
+            with lock:
+                player, self.player = self.player, None
+            if player:
+                try:
+                    player.stdin.close()
+                    player.wait(timeout=30)
+                except Exception:
+                    player.kill()
+
+        def _run(self):
+            while True:
+                try:
+                    generation, text = self.queue.get(timeout=0.25)
+                except queue.Empty:
+                    if self.player:
+                        self._close()  # let the last sentence finish playing
+                    if self.queue.empty() and not self.idle.is_set():
+                        self.idle.set()
+                        if self.on_idle:
+                            self.on_idle()
+                    continue
+                if generation != self.generation:
+                    continue
+                try:
+                    for chunk in voice.synthesize(text):
+                        if generation != self.generation:
+                            break
+                        with lock:
+                            if self.player is None:
+                                self.player = self._open()
+                            player = self.player
+                        player.stdin.write(chunk)
+                        player.stdin.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass  # stopped mid-sentence
+                except Exception:
+                    log.exception("speech failed")
+
+    speaker = Speaker()
+
+    def speaker_went_quiet():
+        if get("state") == "speaking":
+            publish(state="thinking" if claude.busy else "idle")
+
+    speaker.on_idle = speaker_went_quiet
+
+    # ---- turning Claude's markdown into something worth hearing ---------
+
+    class SpeechFilter:
+        """Splits streamed text into sentences and drops what reads badly aloud."""
+
+        SENTENCE_END = re.compile(r"(?<=[.!?…:;])[\"')\]]*\s+|\n+")
+
+        def __init__(self, emit):
+            self.emit = emit
+            self.buffer = ""
+            self.in_code = False
+
+        def feed(self, text):
+            self.buffer += text
+            while True:
+                match = self.SENTENCE_END.search(self.buffer)
+                if not match:
+                    break
+                piece, self.buffer = self.buffer[:match.end()], self.buffer[match.end():]
+                self._line(piece)
+
+        def flush(self):
+            piece, self.buffer = self.buffer, ""
+            self._line(piece)
+            self.in_code = False
+
+        def _line(self, text):
+            if text.strip().startswith("```"):
+                self.in_code = not self.in_code
+                return
+            if self.in_code:
+                return
+            text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)      # [label](url) -> label
+            text = re.sub(r"https?://\S+", "a link", text)
+            text = re.sub(r"`([^`]*)`", r"\1", text)
+            text = re.sub(r"^\s*(#{1,6}|[-*+]|\d+[.)]|>)\s+", "", text)  # headings, bullets, quotes
+            text = re.sub(r"[*_~|]{1,3}", "", text)
+            text = re.sub(r"\s+", " ", text).strip()
+            if re.search(r"\w", text):
+                self.emit(text)
+
+    # ---- Claude Code, one persistent session ---------------------------
+
+    def describe_tool(name, tool_input):
+        tool_input = tool_input or {}
+        for key in ("description", "command", "file_path", "pattern", "query", "url", "prompt"):
+            value = tool_input.get(key)
+            if isinstance(value, str) and value:
+                value = value.replace(os.path.expanduser("~"), "~")
+                return f"{name}: {value[:120]}"
+        return name
+
+    class Claude:
+        def __init__(self):
+            self.proc = None
+            self.busy = False
+            self.cancelled = False
+            self.asked_at = 0.0
+            self.turn_done = threading.Event()
+            self.turn_done.set()
+            self.filter = SpeechFilter(self._speak)
+            self.reply_parts = []
+            self.tool_input = {}
+            self.write_lock = threading.Lock()
+            self.session_id = self._load_session()
+
+        def _load_session(self):
+            try:
+                with open(SESSION_FILE) as f:
+                    value = f.read().strip()
+                uuid.UUID(value)
+                return value
+            except (OSError, ValueError):
+                return ""
+
+        def _save_session(self, value):
+            self.session_id = value
+            with open(SESSION_FILE, "w") as f:
+                f.write(value + "\n")
+            publish(sessionId=value)
+
+        def _speak(self, sentence):
+            if self.asked_at:
+                log.info("first words after %.2fs", time.monotonic() - self.asked_at)
+                self.asked_at = 0.0
+            speaker.say(sentence)
+            if get("state") == "thinking":
+                publish(state="speaking")
+
+        def start(self):
+            if self.proc and self.proc.poll() is None:
+                return
+            with open(os.path.join(HERE, "system-prompt.md")) as f:
+                prompt = f.read()
+            command = [claude_cfg.get("command", "claude"), "-p",
+                       "--input-format", "stream-json", "--output-format", "stream-json",
+                       "--verbose", "--include-partial-messages",
+                       "--permission-mode", claude_cfg.get("permission_mode", "auto"),
+                       "--permission-prompts", "none",
+                       "--disallowed-tools", "AskUserQuestion",
+                       "--append-system-prompt", prompt,
+                       "--name", "Jarvis"]
+            if claude_cfg.get("model"):
+                command += ["--model", claude_cfg["model"]]
+            if claude_cfg.get("effort"):
+                command += ["--effort", claude_cfg["effort"]]
+            command += list(claude_cfg.get("extra_args", []))
+            if self.session_id and os.path.exists(self._transcript_path(self.session_id)):
+                command += ["--resume", self.session_id]
+            else:
+                self._save_session(str(uuid.uuid4()))
+                command += ["--session-id", self.session_id]
+            cwd = os.path.expanduser(claude_cfg.get("cwd", "~"))
+            env = dict(os.environ)
+            if claude_cfg.get("config_dir"):
+                env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(claude_cfg["config_dir"])
+            log.info("starting claude (session %s)", self.session_id)
+            self.proc = subprocess.Popen(command, cwd=cwd, env=env, text=True, bufsize=1,
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
+            publish(sessionId=self.session_id)
+            threading.Thread(target=self._read, args=(self.proc,), daemon=True, name="claude").start()
+            threading.Thread(target=self._read_errors, args=(self.proc,), daemon=True).start()
+
+        def _transcript_path(self, session_id):
+            base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+            if claude_cfg.get("config_dir"):
+                base = os.path.expanduser(claude_cfg["config_dir"])
+            cwd = os.path.realpath(os.path.expanduser(claude_cfg.get("cwd", "~")))
+            project = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+            return os.path.join(base, "projects", project, session_id + ".jsonl")
+
+        def _send(self, message):
+            with self.write_lock:
+                self.proc.stdin.write(json.dumps(message) + "\n")
+                self.proc.stdin.flush()
+
+        def ask(self, text):
+            if self.busy:  # let an interrupted turn finish before the next one starts
+                self.interrupt()
+                self.turn_done.wait(timeout=5)
+            self.start()
+            self.busy = True
+            self.cancelled = False
+            self.turn_done.clear()
+            self.reply_parts = []
+            self.asked_at = time.monotonic()
+            publish(state="thinking", heard=text, reply="", activity="", error="")
+            try:
+                self._send({"type": "user", "message": {"role": "user", "content": text}})
+            except (BrokenPipeError, OSError):
+                self._done()
+                fail("Claude Code stopped unexpectedly")
+
+        def _done(self):
+            self.busy = False
+            self.cancelled = False
+            self.turn_done.set()
+
+        def interrupt(self):
+            if self.busy and not self.cancelled and self.proc and self.proc.poll() is None:
+                self.cancelled = True
+                try:
+                    self._send({"type": "control_request", "request_id": str(uuid.uuid4()),
+                                "request": {"subtype": "interrupt"}})
+                except (BrokenPipeError, OSError):
+                    pass
+            self.filter.buffer = ""
+
+        def new_session(self):
+            self.stop()
+            self._save_session(str(uuid.uuid4()))
+            publish(heard="", reply="", activity="", turns=0, costUsd=0.0)
+            self.start()
+
+        def stop(self):
+            proc, self.proc = self.proc, None
+            self._done()
+            if proc and proc.poll() is None:
+                proc.stdin.close()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+        def _read_errors(self, proc):
+            for line in proc.stderr:
+                if line.strip():
+                    log.warning("claude: %s", line.rstrip())
+
+        def _read(self, proc):
+            for line in proc.stdout:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                try:
+                    self._handle(event)
+                except Exception:
+                    log.exception("could not handle %s", event.get("type"))
+            if proc is self.proc:
+                log.warning("claude exited with %s", proc.wait())
+                self.proc = None
+                if self.busy:
+                    self._done()
+                    fail("Claude Code stopped unexpectedly")
+
+        def _handle(self, event):
+            kind = event.get("type")
+            if kind == "stream_event":
+                inner = event.get("event", {})
+                itype = inner.get("type")
+                if itype == "content_block_start":
+                    block = inner.get("content_block", {})
+                    if block.get("type") == "tool_use":
+                        self.filter.flush()
+                        publish(activity=block.get("name", "Working"))
+                elif itype == "content_block_delta":
+                    delta = inner.get("delta", {})
+                    if delta.get("type") == "text_delta" and self.busy and not self.cancelled:
+                        self.reply_parts.append(delta["text"])
+                        self.filter.feed(delta["text"])
+                elif itype == "content_block_stop":
+                    self.filter.flush()
+            elif kind == "assistant":
+                for block in event.get("message", {}).get("content", []):
+                    if block.get("type") == "tool_use":
+                        publish(activity=describe_tool(block.get("name", ""), block.get("input")))
+                if self.reply_parts:
+                    publish(reply="".join(self.reply_parts)[-4000:])
+            elif kind == "result":
+                self.filter.flush()
+                denied = event.get("permission_denials") or []
+                if denied:
+                    log.info("auto mode blocked: %s", [d.get("tool_name") for d in denied])
+                reply = "".join(self.reply_parts).strip() or (event.get("result") or "").strip()
+                with lock:
+                    turns = status["turns"] + 1
+                    cost = status["costUsd"] + float(event.get("total_cost_usd") or 0)
+                cancelled = self.cancelled
+                self._done()
+                publish(reply=reply[-4000:], activity="", turns=turns, costUsd=round(cost, 4))
+                if event.get("session_id") and event["session_id"] != self.session_id:
+                    self._save_session(event["session_id"])
+                if cancelled:
+                    return  # whoever interrupted already decided what happens next
+                if event.get("is_error"):
+                    fail("Claude Code: " + (reply or str(event.get("subtype")))[:300])
+                    return
+                threading.Thread(target=finish_turn, daemon=True).start()
+
+    claude = Claude()
+
+    # ---- wake word, voice activity, recording ----------------------------
+
+    from openwakeword.model import Model
+    from openwakeword.vad import VAD
+    import openwakeword
+
+    wake_models = []
+    for name in wake_cfg.get("models", ["hey_claude"]):
+        path = name if os.path.isabs(os.path.expanduser(name)) else os.path.join(MODELS_DIR, name + ".onnx")
+        path = os.path.expanduser(path)
+        wake_models.append(path if os.path.exists(path) else name)  # bare names are openWakeWord's own
+    verifiers, gate = {}, 0.0
+    verifier_path = os.path.join(MODELS_DIR, "hey_claude.verifier.pkl")
+    if wake_cfg.get("personal", True) and os.path.exists(verifier_path) and \
+            any(os.path.basename(str(m)) == "hey_claude.onnx" for m in wake_models):
+        verifiers = {"hey_claude": verifier_path}
+        try:
+            with open(os.path.join(MODELS_DIR, "hey_claude.verifier.json")) as f:
+                gate = float(json.load(f).get("gate", 0.0))
+        except (OSError, ValueError):
+            pass
+        log.info("using your trained hey_claude model (gate %.3f)", gate)
+    wake = Model(wakeword_models=wake_models, inference_framework="onnx",
+                 custom_verifier_models=verifiers, custom_verifier_threshold=gate)
+    wake_names = list(wake.models.keys())
+    thresholds = wake_cfg.get("thresholds", {})
+    default_threshold = float(wake_cfg.get("threshold", 0.5))
+    vad = VAD(model_path=os.path.join(os.path.dirname(openwakeword.__file__),
+                                      "resources", "models", "silero_vad.onnx"))
+    publish(wakeWords=[n.replace("_v0.1", "") for n in wake_names])
+    log.info("wake words: %s", ", ".join(wake_names))
+
+    WAKE_PHRASE = re.compile(r"^\W*((hey|hi|ok|okay|yo)\W+)?(claude|clyde|clawed|claud|jarvis)\b\W*", re.I)
+
+    class Recorder:
+        """Reads the microphone and drives listening; released while muted and idle."""
+
+        def __init__(self):
+            self.proc = None
+            self.capture = None          # list of chunks while listening
+            self.preroll = deque(maxlen=int(0.4 / CHUNK_SECONDS))
+            self.history = deque(maxlen=int(1.6 / CHUNK_SECONDS))
+            self.speech_chunks = 0
+            self.silence = 0.0
+            self.elapsed = 0.0
+            self.limit = 0.0
+            self.cooldown_until = 0.0
+            self.peaks = {}
+            self.confirmation = None
+            self.thread = None
+
+        @property
+        def needed(self):
+            return (not get("muted")) or self.capture is not None or get("followUp")
+
+        def ensure(self):
+            if self.needed and (self.proc is None or self.proc.poll() is not None):
+                # JARVIS_MIC_COMMAND swaps the mic for any command printing
+                # 16 kHz mono s16 audio, to test the pipeline with recordings.
+                command = os.environ.get("JARVIS_MIC_COMMAND")
+                command = ["sh", "-c", command] if command else \
+                    ["pw-record", "--rate", str(RATE), "--channels", "1",
+                     "--format", "s16", "--media-role", "Communication", "-"]
+                self.proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                wake.reset()
+                self.thread = threading.Thread(target=self._run, args=(self.proc,), daemon=True, name="mic")
+                self.thread.start()
+            elif not self.needed and self.proc and self.proc.poll() is None:
+                self.proc.terminate()
+
+        def begin(self, follow_up=False, preroll=True, confirmation=None):
+            """Start capturing a request. With a pending `confirmation`, capture
+            silently: the chime and "listening" wait until it is confirmed."""
+            with lock:
+                self.capture = list(self.preroll) if preroll else []
+                self.confirmation = confirmation
+                self.speech_chunks = 0
+                self.speech_seconds = 0.0
+                self.silence = 0.0
+                self.elapsed = 0.0
+                self.limit = float(listen_cfg["follow_up"] if follow_up else listen_cfg["start_timeout"])
+            vad.reset_states()
+            log.info("recording a request (%s)", "follow-up" if follow_up else
+                     "waiting for the wake check" if confirmation else "wake word or Talk")
+            if confirmation is None:
+                self.announce(follow_up)
+            self.ensure()
+
+        def announce(self, follow_up=False):
+            # The clock for "you haven't started / you've stopped talking"
+            # starts at the chime, not at the wake word: with a confirmation
+            # the chime comes up to a second later, and people wait for it.
+            with lock:
+                self.speech_chunks = 0
+                self.silence = 0.0
+                self.elapsed = 0.0
+            if not follow_up:
+                chime("start")
+            publish(state="listening", followUp=follow_up, error="")
+
+        def cancel(self):
+            with lock:
+                self.capture = None
+            publish(followUp=False)
+            self.ensure()
+
+        def _run(self, proc):
+            size = CHUNK * 2
+            while proc.poll() is None:
+                data = proc.stdout.read(size)
+                if len(data) < size:
+                    break
+                chunk = np.frombuffer(data, dtype=np.int16)
+                try:
+                    self._chunk(chunk)
+                except Exception:
+                    log.exception("audio processing failed")
+            if proc is self.proc and self.needed:
+                log.warning("microphone stream ended; reopening")
+                time.sleep(1)
+                self.ensure()
+
+        def _chunk(self, chunk):
+            if self.capture is not None:
+                self._listen(chunk)
+                return
+            self.preroll.append(chunk)
+            self.history.append(chunk)
+            state = get("state")
+            if get("muted") or state in ("transcribing", "starting"):
+                return
+            scores = wake.predict(chunk)
+            for name, score in scores.items():  # log near misses, to tune from real use
+                peak = self.peaks.get(name, 0.0)
+                if score >= 0.05:
+                    self.peaks[name] = max(peak, score)
+                elif peak:
+                    if 0.25 <= peak < float(thresholds.get(name, default_threshold)):
+                        log.info("near miss: %s peaked at %.2f", name, peak)
+                    self.peaks[name] = 0.0
+            if time.monotonic() < self.cooldown_until:
+                return
+            for name, score in scores.items():
+                if score >= float(thresholds.get(name, default_threshold)):
+                    if not self._spoke_recently():
+                        log.info("ignored %s (%.2f): no speech in the last 1.6 s", name, score)
+                        self.cooldown_until = time.monotonic() + 0.5
+                        return
+                    log.info("wake word %s (%.2f) while %s", name, score, state)
+                    self.cooldown_until = time.monotonic() + float(wake_cfg.get("cooldown", 1.5))
+                    before = list(self.history)
+                    wake.reset()
+                    if name in confirm_models:
+                        confirmation = Confirmation()
+                        self.begin(confirmation=confirmation)
+                        threading.Thread(target=confirm_wake, args=(before, len(self.preroll), confirmation),
+                                         daemon=True).start()
+                    else:
+                        barge_in()
+                        self.begin()
+                    return
+
+        def _spoke_recently(self):
+            """A wake word is speech: refuse wakes on hum, clicks or a quiet room."""
+            vad.reset_states()
+            speech = sum(vad.predict(c, frame_size=640) >= 0.3 for c in self.history)
+            return speech >= 2
+
+        def _listen(self, chunk):
+            self.capture.append(chunk)
+            pending = self.confirmation
+            if pending is not None and not pending.accepted:
+                return  # keep the audio, but don't time anything before the chime
+            self.elapsed += CHUNK_SECONDS
+            probability = vad.predict(chunk, frame_size=640)
+            started = self.speech_chunks >= 3
+            # Starting takes clear speech; once you are talking, quieter
+            # stretches (trailing off, thinking aloud) still count as talking.
+            threshold = float(listen_cfg.get("vad_continue", 0.25) if started
+                              else listen_cfg.get("vad_threshold", 0.5))
+            if probability >= threshold:
+                self.speech_chunks += 1
+                self.speech_seconds += CHUNK_SECONDS
+                self.silence = 0.0
+            else:
+                self.silence += CHUNK_SECONDS
+            started = self.speech_chunks >= 3
+            if not started and self.elapsed >= self.limit:
+                follow_up = get("followUp")
+                pending, self.confirmation = self.confirmation, None
+                audio, self.capture = np.concatenate(self.capture), None
+                if pending is not None and not pending.accepted:
+                    self.ensure()
+                    return  # a wake nobody confirmed: leave no trace
+                keep_capture(audio, "nobody-spoke")
+                log.info("request dropped: no speech within %.0f s", self.limit)
+                publish(state="idle", followUp=False)
+                if not follow_up:
+                    chime("nothing")
+                self.ensure()
+                return
+            ended_by_silence = started and self.silence >= float(listen_cfg["end_silence"])
+            if ended_by_silence or self.elapsed >= float(listen_cfg["max_seconds"]):
+                audio, self.capture = np.concatenate(self.capture), None
+                reason = "silence" if ended_by_silence else "max-length"
+                log.info("request recorded: %.1f s, %.1f s of it speech, ended by %s",
+                         len(audio) / RATE, self.speech_seconds,
+                         f"{self.silence:.1f} s of silence" if ended_by_silence
+                         else f"the {listen_cfg['max_seconds']} s limit")
+                keep_capture(audio, reason)
+                pending, self.confirmation = self.confirmation, None
+                threading.Thread(target=transcribe_and_ask, args=(audio, pending), daemon=True).start()
+
+    CAPTURES = os.path.join(RUNTIME_DIR, "captures")
+
+    def keep_capture(audio, reason):
+        """The last five requests as WAV files, to check why one was cut off."""
+        os.makedirs(CAPTURES, exist_ok=True)
+        path = os.path.join(CAPTURES, time.strftime("%H%M%S-") + reason + ".wav")
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(RATE)
+            w.writeframes(audio.tobytes())
+        for old in sorted(os.listdir(CAPTURES))[:-5]:
+            os.unlink(os.path.join(CAPTURES, old))
+
+    recorder = Recorder()
+
+    # ---- Superwhisper -----------------------------------------------------
+
+    SW_SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "superwhisper", "control.sock")
+
+    def superwhisper_status():
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(5)
+            s.connect(SW_SOCK)
+            s.sendall(b'{"version":1,"command":"status"}\n')
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        return json.loads(buf)
+
+    def superwhisper_language():
+        """The language set in Superwhisper, for requests it didn't transcribe."""
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(5)
+                s.connect(SW_SOCK)
+                s.sendall(b'{"version":1,"command":"general_get"}\n')
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+            return json.loads(buf).get("config", {}).get("language")
+        except (OSError, ValueError):
+            return None
+
+    def transcribe(audio, name="utterance", entry=None):
+        """Text Superwhisper hears in `audio`. Pass a dict as `entry` to get
+        back the status `last` record (its createdAt names the history entry)."""
+        path = os.path.join(RUNTIME_DIR, name + ".wav")
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(RATE)
+            w.writeframes(audio.tobytes())
+        out = subprocess.run(["superwhisper", "transcribe", path], capture_output=True, text=True, timeout=30)
+        try:
+            session = json.loads(out.stdout)["session_id"]
+        except (ValueError, KeyError):
+            raise RuntimeError((out.stderr or out.stdout or "superwhisper transcribe failed").strip())
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            current = superwhisper_status()
+            last = current.get("last") or {}
+            if last.get("session_id") == session and current.get("phase") == "idle":
+                if entry is not None:
+                    entry.update(last)
+                # Not `text`: that has been through Superwhisper's cleanup model,
+                # which answered "which is bigger, seven or nine?" with "Nine is
+                # bigger." Claude copes with raw speech; vocabulary fixes stay.
+                for key in ("vocabulary_corrected", "prepared", "raw", "text"):
+                    if last.get(key):
+                        return last[key].strip()
+                return ""
+            time.sleep(0.05)
+        raise RuntimeError("Superwhisper took too long to transcribe")
+
+    # ---- the conversation loop -------------------------------------------
+
+    def fail(message):
+        log.error(message)
+        speaker.stop()
+        chime("error")
+        notify("Jarvis hit a problem", message)
+        with lock:
+            recorder.capture = None
+        publish(state="error", error=message, activity="", followUp=False)
+        recorder.ensure()
+
+    class Confirmation:
+        def __init__(self):
+            self.done = threading.Event()
+            self.accepted = False
+
+    # A personal wake model trained on ten takes can't tell "hey" from
+    # "hey Claude", so a hey_claude wake counts only once Superwhisper hears
+    # "Claude" in the last 1.6 s (about 0.3 s). On the user's takes that
+    # accepted 9 of 10 and none of 10 takes cut off after "hey".
+    confirm_models = {n for n in wake_names if n.startswith("hey_claude")} \
+        if wake_cfg.get("confirm", True) else set()
+    CLAUDE_HEARD = re.compile(r"\b(claude|claud|clod|clode|klod|clawed|cloud)\b", re.I)
+
+    def forget_entry(entry):
+        """Jarvis's own wake checks don't belong in the user's dictation history."""
+        if entry.get("createdAt"):
+            subprocess.Popen(["superwhisper", "history", "delete", str(entry["createdAt"]), "--confirm"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def confirm_wake(before, preroll, confirmation):
+        # The model can fire before "Claude" has ended: give it 0.4 s more.
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            capture = recorder.capture
+            if capture is None or len(capture) >= preroll + 5:
+                break
+            time.sleep(0.02)
+        after = list(capture[preroll:preroll + 5]) if capture else []
+        snippet = np.concatenate(before + after)
+        entry, text = {}, ""
+        try:
+            text = transcribe(snippet, "wake", entry)
+        except Exception as exc:
+            log.warning("could not check the wake word: %s", exc)
+        forget_entry(entry)
+        confirmation.accepted = bool(CLAUDE_HEARD.search(text))
+        confirmation.done.set()
+        if not confirmation.accepted:
+            log.info("not a wake: Superwhisper heard %r", text)
+            with lock:
+                if recorder.confirmation is confirmation:
+                    recorder.capture = None
+                    recorder.confirmation = None
+            recorder.ensure()
+            return
+        log.info("confirmed: %r", text)
+        barge_in()
+        with lock:
+            still_capturing = recorder.confirmation is confirmation and recorder.capture is not None
+        if still_capturing:
+            recorder.announce()
+
+    def transcribe_and_ask(audio, confirmation=None):
+        if confirmation is not None:
+            confirmation.done.wait(timeout=15)
+            if not confirmation.accepted:
+                return
+        publish(state="transcribing", followUp=False)
+        chime("stop")
+        started = time.monotonic()
+        entry = {}
+        try:
+            text = transcribe(audio, entry=entry)
+        except Exception as exc:
+            fail(f"Transcription failed: {exc}")
+            return
+        reply_language["code"] = spoken_language(entry.get("language") or superwhisper_language())
+        if get("state") != "transcribing":
+            return  # stopped, or a new question started, while transcribing
+        text = WAKE_PHRASE.sub("", text).strip()
+        log.info("heard in %.2fs (%s): %r", time.monotonic() - started, reply_language["code"], text)
+        if not re.search(r"\w", text):
+            chime("nothing")
+            publish(state="idle")
+            recorder.ensure()
+            return
+        claude.ask(text)
+
+    def finish_turn():
+        """Wait for the spoken reply to end, then listen for a follow-up."""
+        while speaker.speaking:
+            time.sleep(0.05)
+            if claude.busy or get("state") in ("listening", "transcribing"):
+                return  # a new question started meanwhile
+        if claude.busy or get("state") in ("listening", "transcribing"):
+            return
+        if get("state") == "error":
+            return
+        if float(listen_cfg.get("follow_up", 0)) > 0:
+            recorder.begin(follow_up=True, preroll=False)
+        else:
+            publish(state="idle")
+            recorder.ensure()
+
+    def barge_in():
+        speaker.stop()
+        claude.interrupt()
+
+    # ---- control socket ---------------------------------------------------
+
+    def handle(request):
+        command = request.get("command")
+        state = get("state")
+        if command == "status":
+            with lock:
+                return {"ok": True, **status}
+        if command == "listen" or (command == "toggle" and state in ("idle", "error")):
+            barge_in()
+            recorder.begin()
+            return {"ok": True}
+        if command in ("stop", "toggle"):
+            barge_in()
+            with lock:
+                recorder.capture = None
+                recorder.confirmation = None
+            publish(state="idle", activity="", followUp=False)
+            recorder.ensure()
+            return {"ok": True}
+        if command == "ask":
+            barge_in()
+            recorder.cancel()
+            reply_language["code"] = spoken_language(superwhisper_language())
+            claude.ask(request.get("text", ""))
+            return {"ok": True}
+        if command == "say":
+            reply_language["code"] = spoken_language(superwhisper_language())
+            speaker.say(request.get("text", ""))
+            return {"ok": True}
+        if command == "new":
+            barge_in()
+            claude.new_session()
+            publish(state="idle")
+            return {"ok": True, "sessionId": claude.session_id}
+        if command in ("mute", "unmute", "toggle-mute"):
+            muted = {"mute": True, "unmute": False}.get(command, not get("muted"))
+            publish(muted=muted)
+            recorder.ensure()
+            return {"ok": True, "muted": muted}
+        return {"ok": False, "error": f"unknown command {command!r}"}
+
+    def serve():
+        if os.path.exists(CONTROL_SOCK):
+            os.unlink(CONTROL_SOCK)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(CONTROL_SOCK)
+        os.chmod(CONTROL_SOCK, 0o600)
+        server.listen(8)
+        while True:
+            conn, _ = server.accept()
+            with conn:
+                try:
+                    conn.settimeout(5)
+                    buf = b""
+                    while not buf.endswith(b"\n"):
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    reply = handle(json.loads(buf or b"{}"))
+                except Exception as exc:
+                    log.exception("control request failed")
+                    reply = {"ok": False, "error": str(exc)}
+                try:
+                    conn.sendall((json.dumps(reply) + "\n").encode())
+                except OSError:
+                    pass
+
+    def shutdown(*_):
+        speaker.stop()
+        claude.stop()
+        if recorder.proc:
+            recorder.proc.terminate()
+        for path in (STATE_FILE, CONTROL_SOCK):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+
+    if not shutil.which(claude_cfg.get("command", "claude")):
+        fail(f"{claude_cfg.get('command', 'claude')} is not on PATH")
+    else:
+        claude.start()  # warm up so the first question is fast
+        publish(state="idle")
+    recorder.ensure()
+    threading.Thread(target=serve, daemon=True, name="control").start()
+    while True:  # heartbeat, so the widget can tell a crashed daemon from an idle one
+        time.sleep(10)
+        publish()
+
+
+def train_main(args):
+    import subprocess
+    if "-h" in args or "--help" in args:
+        print("usage: jarvis train [--reset]\n\nRecord ten takes of \"hey Claude\" and a short reading, and "
+              "build a wake word model for your voice.\nTakes accumulate across runs; --reset starts over.")
+        return 0
+    if not os.path.exists(VENV_PYTHON):
+        print("jarvis: run install.sh first", file=sys.stderr)
+        return 1
+    was_muted = None
+    try:
+        was_muted = control("status").get("muted")
+        control("mute")
+    except OSError:
+        pass  # not running; nothing to pause
+    try:
+        code = subprocess.call([VENV_PYTHON, os.path.join(HERE, "train.py"), *args])
+    except KeyboardInterrupt:
+        code = 130
+    finally:
+        if was_muted is False:
+            try:
+                control("unmute")
+            except OSError:
+                pass
+    if code == 0:
+        subprocess.call(["systemctl", "--user", "restart", "houss-jarvis.service"])
+        print("Jarvis restarted with your voice model. Try \"hey Claude\".")
+    return code
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if argv[0] == "daemon":
+        daemon_main()
+        return 0
+    if argv[0] == "train":
+        return train_main(argv[1:])
+    if argv[0] == "open":
+        return open_main()
+    if argv[0] in CONTROL_COMMANDS:
+        return client_main(argv)
+    print(f"jarvis: unknown command {argv[0]!r}\n\n{__doc__.strip()}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

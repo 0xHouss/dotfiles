@@ -1,0 +1,20 @@
+[Unit]
+Description=Jarvis: say "hey Claude" and talk to Claude Code
+After=graphical-session.target pipewire.service superwhisper.service
+Wants=superwhisper.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.config/omarchy/plugins/houss.jarvis/jarvis daemon
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Optional, mode 600: CLAUDE_CODE_OAUTH_TOKEN=... from `claude setup-token`
+EnvironmentFile=-%h/.config/houss-jarvis/env
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=10
+
+[Install]
+WantedBy=graphical-session.target

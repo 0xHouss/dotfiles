@@ -1,0 +1,77 @@
+# Jarvis defaults. Override any key in ~/.config/houss-jarvis/config.toml
+# (same sections, only the keys you change), then:
+#   systemctl --user restart houss-jarvis
+
+[wake]
+# Built-in openWakeWord names, or names of .onnx files in
+# ~/.local/share/houss-jarvis/models, or absolute paths to .onnx models.
+# hey_claude is https://huggingface.co/gdiamos/hey-claude; it is strict, so
+# hey_jarvis stays on as a backup that always wakes.
+models = ["hey_claude", "hey_jarvis"]
+threshold = 0.5
+# Per-model thresholds win over `threshold`, e.g. { hey_claude = 0.3 }
+thresholds = {}
+# Seconds after a wake before another can fire.
+cooldown = 1.5
+# Use the personal hey_claude model that `jarvis train` builds, if there is one.
+personal = true
+# Before a hey_claude wake counts, Superwhisper transcribes the last 1.6 s and
+# it must contain "Claude" (about 0.3 s; the check is removed from its history).
+confirm = true
+# Start with the wake word off (the mic is released until you unmute).
+start_muted = false
+
+[listen]
+# Seconds to start talking after the wake word before giving up.
+start_timeout = 6.0
+# Seconds of silence that end what you are saying. 1.0 cut people off while
+# they paused to think mid-sentence.
+end_silence = 2.5
+# Longest a single request can be.
+max_seconds = 120
+# Silero voice-activity threshold, 0-1, for noticing that you started talking.
+vad_threshold = 0.5
+# Lower threshold once you are talking, so quiet stretches don't count as
+# silence and cut you off.
+vad_continue = 0.25
+# After a reply, keep listening this long for a follow-up without the wake
+# word. 0 turns follow-ups off.
+follow_up = 6.0
+# Superwhisper's start/stop sounds around each request.
+chimes = true
+
+[claude]
+command = "claude"
+# Empty uses your Claude Code default. sonnet answers noticeably faster by voice.
+model = "sonnet"
+# Empty uses the model's default effort.
+effort = ""
+# auto: Claude decides what is safe to run; anything it judges risky is
+# refused rather than asked about, since nobody is at a prompt.
+permission_mode = "auto"
+# Where Claude works from: its CLAUDE.md and skills load from here, and its
+# transcript lives under this project in <config dir>/projects.
+cwd = "~"
+# Set to use a Claude Code config directory other than ~/.claude.
+config_dir = ""
+extra_args = []
+
+[voice]
+# kokoro: natural, about 330 MB of models. piper: smaller and robotic.
+engine = "kokoro"
+# Kokoro voices (first letter is the accent: a = American, b = British;
+# second is f/m): bm_george bm_lewis bm_fable bm_daniel am_michael am_fenrir
+# am_puck af_heart af_bella bf_emma bf_isabella … listed in
+# https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md
+voice = "bm_george"
+# Spoken when Superwhisper is set to French. Kokoro's only French voice.
+voice_fr = "ff_siwis"
+# Overrides the accent the voice name implies: "en-us" or "en-gb".
+lang = ""
+# kokoro-v1.0.onnx, or kokoro-v1.0.int8.onnx (smaller, a little rougher;
+# install.sh fetches only the default).
+kokoro_model = "kokoro-v1.0.onnx"
+# Used when engine = "piper": a voice in models/voices, or a path.
+piper_model = "en_GB-alan-medium"
+speed = 1.2
+volume = 1.0

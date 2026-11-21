@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "houss.jarvis",
+  "name": "Jarvis",
+  "version": "1.0.0",
+  "author": "0xHouss",
+  "license": "MIT",
+  "description": "Say \"hey Claude\", ask out loud, and hear Claude Code answer. Superwhisper transcribes, piper speaks, one Claude session remembers.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Jarvis",
+    "description": "Voice assistant status: listening, thinking, speaking. Click to talk or stop, right-click for the last exchange.",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -38,6 +38,9 @@
           "id": "houss.tailscale"
         },
         {
+          "id": "houss.jarvis"
+        },
+        {
           "id": "omarchy.agents"
         },
         {

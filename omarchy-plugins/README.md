@@ -142,6 +142,133 @@ To resync after an upgrade, copy upstream's
 manifest differs only by id, name, author and `clonedFrom`. Last synced with
 Omarchy 4.5.0.
 
+## `houss.jarvis`
+
+An original plugin, not a clone: a voice assistant for Claude Code. Say
+"hey Claude" (or "hey Jarvis"), ask, and hear the answer.
+
+Install, daily use, settings and troubleshooting are in the plugin's own
+[README](.config/omarchy/plugins/houss.jarvis/README.md). This section is the
+design notes: how it is built and why.
+
+```
+pw-record ─► openWakeWord ─► Silero VAD ─► superwhisper transcribe
+                                                │
+       pw-play ◄── Kokoro ◄── sentences ◄── claude -p (stream-json, one session)
+```
+
+The voice is Kokoro 82M (`kokoro-onnx`, `bm_george` by default), about four
+times faster than real time on this CPU, so each sentence starts speaking
+roughly half a second after Claude finishes writing it. It replaced piper, which
+was quicker but robotic; `voice.engine = "piper"` brings piper back.
+
+Everything lives in the plugin folder:
+
+- `jarvis` is both the daemon (`jarvis daemon`, re-executed inside the
+  virtualenv) and its stdlib-only client: `listen`, `stop`, `toggle`, `ask`,
+  `say`, `new`, `mute`, `unmute`, `toggle-mute`, `status`, plus `train` and
+  `open` (below). They talk over
+  `$XDG_RUNTIME_DIR/houss-jarvis/control.sock`; the daemon mirrors its state
+  to `state.json` beside it, rewritten at least every 10 s, which is all
+  `Panel.qml` reads.
+- `install.sh` builds `~/.local/share/houss-jarvis/{venv,models}`, links
+  `~/.local/bin/jarvis`, and links and enables `houss-jarvis.service`.
+  Rerunning it is safe. The `hey_claude` model
+  (huggingface.co/gdiamos/hey-claude, Apache-2.0) is pinned by revision and
+  sha256.
+- `config.toml` holds the defaults; `~/.config/houss-jarvis/config.toml`
+  overrides single keys and is not in the repo.
+- `system-prompt.md` is appended to Claude Code's prompt: answers are spoken,
+  so no markdown, short and lead with the answer.
+
+Decisions worth keeping:
+
+- One persistent `claude -p --input-format stream-json` process, so there is
+  one conversation and no start-up cost per question (first words arrive about
+  a second after the question). The session id is kept in
+  `~/.local/state/houss-jarvis/session-id` and resumed after a restart; `jarvis
+  new` starts another. It is named "Jarvis" and runs from `claude.cwd` (`~` by default; a local
+  override can point it at a folder whose CLAUDE.md and skills give Claude
+  more context). `jarvis open`, behind the widget's
+  "Open in terminal", resumes it with the daemon's directory, config dir and
+  env file, as `--fork-session`, so the copy never writes to the daemon's
+  session. Changing `cwd` starts a new conversation, since Claude Code keeps
+  sessions per project.
+- `--permission-mode auto --permission-prompts none`: Claude decides what is
+  safe and anything risky is refused, since nobody is at a prompt.
+  `AskUserQuestion` is disallowed; Claude asks out loud and the follow-up
+  window (`listen.follow_up`, 6 s with no wake word) takes the answer.
+- Superwhisper is driven with `transcribe FILE`, not `start`/`stop`: those
+  paste into the focused window. `transcribe` returns a session id at once,
+  and the result is read from the control socket's `status.last` when that
+  id appears with `phase: idle`.
+- Jarvis sends Claude Superwhisper's `vocabulary_corrected` transcript, not
+  `text`: `text` has been through Superwhisper's cleanup model, which once
+  answered a spoken question ("Nine is bigger.") instead of transcribing it.
+- The silence that ends a request (`listen.end_silence`, 2.5 s; 1.0 cut people
+  off mid-thought) and the start timeout are timed from the chime, not the
+  wake word, because the wake check delays the chime and people wait for it.
+- Starting a request takes Silero speech at 0.5 (`listen.vad_threshold`);
+  once you are talking, 0.25 (`listen.vad_continue`) counts as still talking,
+  so trailing off or a quiet stretch doesn't add up to the end silence. Each
+  request logs its length, speech time and why it ended, and the last five
+  are kept in `$XDG_RUNTIME_DIR/houss-jarvis/captures/` to check a cut-off.
+- Replies are spoken in the language Superwhisper transcribed the request in
+  (`last.language`; for typed `ask`/`say`, its configured language):
+  French uses `voice.voice_fr` (`ff_siwis`, Kokoro's only French voice),
+  anything else `voice.voice`. Superwhisper reports its setting, not a
+  detected language, so switching language there switches Jarvis.
+- openWakeWord 0.6.0 is installed `--no-deps`: it declares `tflite-runtime`,
+  which has no wheel for Python 3.14, and only its ONNX path is used.
+- Muting the wake word stops `pw-record`, so the mic is released, not just
+  ignored. Talk (click, or `jarvis listen`) still works while muted.
+- The service runs with the systemd user environment, not T3 Code's or a
+  shell's, so it gets Claude Code's credentials from two files outside the
+  repo, mirroring a T3 Code proxy provider: `~/.config/houss-jarvis/config.toml`
+  sets `claude.config_dir` to that provider's Claude config folder, and
+  `~/.config/houss-jarvis/env` (mode 600, read by the unit's
+  `EnvironmentFile`) holds its `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN`.
+  A token changed in T3 Code has to be changed there too. Plain
+  `~/.claude` (`claude auth login`) also works if those files are removed.
+
+`hey_claude` was trained on synthetic American and British voices and can
+score a real accent near zero. `jarvis train` (`train.py`) records 10 s of
+room silence, ten takes and a short reading, adds Kokoro-voiced sound-alikes as
+negatives, and fits a
+logistic regression on openWakeWord's embeddings, saved as
+`models/hey_claude.verifier.pkl`. The daemon loads it as an openWakeWord custom
+verifier with a gate of 0, so it judges every frame rather than only frames
+the stock model already likes; openWakeWord's own `train_custom_verifier` was
+not usable because it learns only from takes that already wake the stock
+model. Takes pile up in `~/.local/share/houss-jarvis/training`, so rerunning it
+adds to them (`--reset` starts over), and `wake.personal = false` turns it off.
+The first trained model had speech-only negatives and woke on a quiet room
+every few seconds, so room sound (the silence recording, and the lead-in of
+every take, scored the way the daemon sees it after a reset) is now among the
+negatives, and the daemon also refuses any wake without Silero-detected speech
+in the last 1.6 s. The journal logs a "near miss" when a wake score peaks
+between 0.25 and the threshold.
+
+Ten takes are not enough for the personal model to tell "hey" from
+"hey Claude": in leave-one-out tests it caught every unseen take but also
+fired on 25 of 30 takes cut off after "hey". So a hey_claude wake is only a
+candidate (`wake.confirm`): Jarvis keeps capturing silently, Superwhisper
+transcribes the last 1.6 s plus 0.4 s more, and the wake counts only if the
+text has "Claude" or a near spelling ("Clod", "Claud", …); then the chime
+plays. It costs about 0.3 s. On the takes, Superwhisper heard "Claude" in 9
+of 10 full takes and in none of the cut-off ones. The check is deleted from
+Superwhisper's history afterwards; the request itself stays there.
+`JARVIS_MIC_COMMAND` (a shell command printing 16 kHz mono s16) replaces
+the microphone, to replay recordings through the whole pipeline.
+
+Known limits: `hey_claude` also wakes on "hey Clyde" and "clawed" (`hey_jarvis`
+is a fallback). Barge-in by voice while
+Jarvis is talking is unreliable on the laptop speakers because its own voice
+masks the wake word; click the widget or bind `jarvis stop`/`jarvis toggle`.
+The widget is not hot-reloaded through the stow symlink, like the others:
+restart the shell after editing `Panel.qml`. The daemon picks up edits with
+`systemctl --user restart houss-jarvis`.
+
 ## shell.json is deliberately not stowed
 
 `omarchy-shell-config` rewrites `~/.config/omarchy/shell.json` with
