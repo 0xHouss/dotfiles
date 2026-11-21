@@ -49,8 +49,10 @@ module's internals, so after an Omarchy upgrade check that `hyprctl workspaces`
 still shows 6-10 on `HDMI-A-1` and nothing numbered above 10.
 
 **omarchy-plugins** — `omarchy-shell` plugins, all clones of first-party ones
-made with `omarchy-plugin-clone`. `omarchy-plugins/README.md` documents what
-each clone changes, why cloning was the route, and why `shell.json` is
+made with `omarchy-plugin-clone` except `houss.jarvis`, an original voice
+assistant whose daemon, installer and systemd unit live in its folder.
+`omarchy-plugins/README.md` documents what each clone changes, why cloning was
+the route, how Jarvis is wired, and why `shell.json` is
 deliberately not stowed — read it before touching anything in this package.
 `.stow-local-ignore` keeps that README and `shell.json.reference` out of
 `$HOME`. `houss.menu` also reads `~/.config/omarchy/extensions/omarchy-menu.local.jsonc`,
