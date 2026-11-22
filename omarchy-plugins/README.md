@@ -95,7 +95,11 @@ hides itself with no way back on (upstream basecamp/omarchy#7936).
 - `bluetooth-power` turns off by blocking only the `hci*` rfkills, so the
   module stays on the bus and BlueZ just reports `Powered: no`. systemd-rfkill
   saves hci0's block under its own path, so "off" still survives a reboot.
-  On still goes through `omarchy-bluetooth-power on`.
+  On still goes through `omarchy-bluetooth-power on`. If the adapter is
+  already powered, the panel has missed a power-up (it happens after resuming
+  from hibernation, when BlueZ re-creates the adapter): the script blocks hci*
+  before turning on, so the panel gets a real `Powered` change to resync on
+  instead of a no-op unblock that leaves it stuck on "Turned Off".
 - `Panel.qml` treats a missing adapter as "off" instead of "no hardware": the
   widget and switch stay visible and the toggle sends `on`. That covers a
   type-wide block set by anything else.

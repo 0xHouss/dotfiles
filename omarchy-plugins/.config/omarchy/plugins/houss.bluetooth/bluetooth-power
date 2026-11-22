@@ -12,20 +12,35 @@
 # BlueZ keeps the adapter and just reports Powered: no. systemd-rfkill saves
 # hci0's state under its own path, so "off" still survives a reboot.
 #
-# On is unchanged. The stock helper's type-wide unblock also clears a platform
-# block that something else set.
+# On goes through the stock helper, whose type-wide unblock also clears a
+# platform block that something else set.
+#
+# The panel only ever asks for the opposite of what it believes, so "on" for an
+# adapter that is already powered means the panel has missed a power-up. That
+# happens after resuming from hibernation, when BlueZ re-creates the adapter.
+# Unblocking is then a no-op, BlueZ emits nothing, and the panel would stay on
+# "Turned Off" no matter how often the switch is clicked. Dropping the adapter
+# first makes the unblock a real Powered change that the panel sees.
+
+block_hci() {
+  # No hci switch means the adapter is already gone, so there is nothing to
+  # turn off. Never fall back to the type-wide block: that is the one that
+  # powers the module off the bus.
+  for id in $(rfkill -n -o ID,DEVICE | awk '$2 ~ /^hci/ {print $1}'); do
+    rfkill block "$id"
+  done
+}
 
 case "${1:-}" in
   on)
+    if omarchy-bluetooth-power is-on; then
+      block_hci
+      sleep 0.5
+    fi
     exec omarchy-bluetooth-power on
     ;;
   off)
-    # No hci switch means the adapter is already gone, so there is nothing to
-    # turn off. Never fall back to the type-wide block: that is the one that
-    # powers the module off the bus.
-    for id in $(rfkill -n -o ID,DEVICE | awk '$2 ~ /^hci/ {print $1}'); do
-      rfkill block "$id"
-    done
+    block_hci
     ;;
   *)
     echo "Usage: bluetooth-power <on|off>" >&2
