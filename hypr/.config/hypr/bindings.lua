@@ -46,6 +46,12 @@ o.bind("SUPER + SHIFT + N", "Instant Note", {
 
 o.bind("SUPER + D", "Discord", { launch = "vesktop", focus = "^vesktop$" })
 
+hl.unbind("SUPER + SHIFT + T") -- Activity (btop), also on CTRL+SHIFT+ESCAPE below
+o.bind("SUPER + SHIFT + T", "T3 Code", {
+	launch = (os.getenv("HOME") or "") .. "/.local/share/t3code/T3-Code.AppImage",
+	focus = "^com\\.t3tools\\.T3Code$",
+})
+
 hl.unbind("SUPER + O") -- Pop window out
 o.bind("SUPER + O", "Obsidian", { launch = "obsidian", focus = "^md\\.obsidian\\.Obsidian$" })
 
