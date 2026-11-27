@@ -1,0 +1,116 @@
+#!/bin/bash
+# exo: open my Excalidraw answers for a TD/TP sheet, or start new ones.
+#
+# Lists every "(Réponses).excalidraw" file under ~/Documents/Studies (most
+# recently edited first), then every TD/TP sheet that has no answers yet.
+# Picking answers opens the sheet and the answers in Excalidraw. Picking a sheet creates its empty
+# answers file next to it, named after it, and opens the sheet and the canvas.
+#
+# Naming (see ~/Documents/Studies/CLAUDE.md):
+#   TD 03 - Grammaires.pdf            -> TD 03 - Grammaires (Réponses).excalidraw
+#   TD 02 - Unix Processes (Teacher)  -> TD 02 - Unix Processes (Réponses, Teacher).excalidraw
+
+set -euo pipefail
+
+root="$HOME/Documents/Studies"
+icon_open=$'\U000F0F49'  # drawing
+icon_new=$'\U000F0415'   # plus
+
+# Answers path for a sheet path.
+answers_for() {
+	local dir base
+	dir=$(dirname "$1")
+	base=$(basename "${1%.*}")
+	if [[ $base =~ ^(.*)\ \(([^()]*)\)$ ]]; then
+		echo "$dir/${BASH_REMATCH[1]} (Réponses, ${BASH_REMATCH[2]}).excalidraw"
+	else
+		echo "$dir/$base (Réponses).excalidraw"
+	fi
+}
+
+# "THP · TD 03 - Grammaires" for an answers or sheet path.
+label_for() {
+	local module base
+	module=$(basename "$(dirname "$(dirname "$1")")")
+	base=$(basename "${1%.*}")
+	base=${base/ (Réponses)/}
+	base=${base/(Réponses, /(}
+	echo "$module · $base"
+}
+
+# TD/TP sheets: one per name, the PDF when the same sheet also comes as a Word
+# file. sheet_of maps an answers path to its sheet.
+declare -A sheet=()
+while IFS= read -r -d '' f; do
+	key="${f%.*}"
+	if [[ -z ${sheet[$key]:-} || ${f,,} == *.pdf ]]; then sheet[$key]="$f"; fi
+done < <(find "$root" -mindepth 5 -maxdepth 5 -path '*/S*/*/T[DP]/*' \
+	\( -iname '*.pdf' -o -iname '*.docx' -o -iname '*.doc' -o -iname '*.odt' \) \
+	! -iname '*Corrigé*' ! -iname '*Réponses*' -print0)
+
+declare -A sheet_of=()
+for k in "${!sheet[@]}"; do sheet_of["$(answers_for "${sheet[$k]}")"]="${sheet[$k]}"; done
+
+declare -A target=()
+options=()
+declare -A sheet_for=()
+
+# Existing answers, most recently edited first.
+while IFS= read -r -d '' f; do
+	label=$(label_for "$f")
+	options+=("$icon_open"$'\t'"$label"$'\t'"Continuer")
+	target["$label"$'\t'"Continuer"]="$f"
+	sheet_for["$label"$'\t'"Continuer"]="${sheet_of[$f]:-}"
+done < <(find "$root" -mindepth 5 -maxdepth 5 -path '*/S*/*/T[DP]/*' -name '*Réponses*.excalidraw' -printf '%T@\t%p\0' |
+	sort -z -rn | cut -z -f2-)
+
+# Sheets with no answers yet.
+while IFS= read -r key; do
+	f=${sheet[$key]}
+	[[ -e $(answers_for "$f") ]] && continue
+	label=$(label_for "$f")
+	options+=("$icon_new"$'\t'"$label"$'\t'"Nouvelle feuille")
+	target["$label"$'\t'"Nouvelle feuille"]="$f"
+done < <(for k in "${!sheet[@]}"; do label_for "$k.x" | tr '\n' '\t'; echo "$k"; done | sort -V | cut -f2-)
+
+(( ${#options[@]} )) || { notify-send "exo" "No TD/TP sheets found in $root"; exit 1; }
+
+if [[ ${1:-} == --list ]]; then
+	for o in "${options[@]}"; do
+		k=${o#*$'\t'}
+		printf '%s\t%s\t%s\n' "$o" "${target[$k]}" "${sheet_for[$k]:-}"
+	done
+	exit 0
+fi
+
+choice=$(omarchy-menu-select "Réponses" "${options[@]}" -- --width 700) || exit 0
+file=${target[$choice]:-}
+[[ -n $file ]] || exit 1
+
+open() { setsid -f gio open "$1" >/dev/null 2>&1; }
+
+if [[ $choice == *$'\t'"Nouvelle feuille" ]]; then
+	answers=$(answers_for "$file")
+	cat >"$answers" <<'EOF'
+{
+  "type": "excalidraw",
+  "version": 2,
+  "source": "https://excalidraw.com",
+  "elements": [],
+  "appState": { "viewBackgroundColor": "#ffffff", "gridSize": null },
+  "files": {}
+}
+EOF
+	open "$file"
+	sleep 0.5
+	open "$answers"
+else
+	sheet_file=${sheet_for[$choice]:-}
+	if [[ -n $sheet_file ]]; then
+		open "$sheet_file"
+		sleep 0.5
+	else
+		notify-send "exo" "No sheet found next to $(basename "$file")"
+	fi
+	open "$file"
+fi
