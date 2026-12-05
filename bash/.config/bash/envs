@@ -18,6 +18,11 @@ esac
 
 export MANPAGER="nvim +Man!"
 export PATH="$HOME/.cargo/bin:$PATH"
+# Lean 4 toolchain (elan): lean, lake
+case ":$PATH:" in
+*":$HOME/.elan/bin:"*) ;;
+*) export PATH="$HOME/.elan/bin:$PATH" ;;
+esac
 export SSH_AUTH_SOCK=$HOME/.bitwarden-ssh-agent.sock
 
 . "$HOME/.cargo/env"
