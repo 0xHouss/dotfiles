@@ -29,6 +29,9 @@ start_timeout = 6.0
 end_silence = 2.5
 # Longest a single request can be.
 max_seconds = 120
+# Longest a press-to-talk recording (`jarvis talk`, AltGr+Space) can run
+# before it is sent anyway, in case the second press never comes.
+talk_max_seconds = 300
 # Silero voice-activity threshold, 0-1, for noticing that you started talking.
 vad_threshold = 0.5
 # Lower threshold once you are talking, so quiet stretches don't count as
@@ -43,9 +46,9 @@ chimes = true
 [claude]
 command = "claude"
 # Empty uses your Claude Code default. sonnet answers noticeably faster by voice.
-model = "sonnet"
+model = "claude-sonnet-5-5"
 # Empty uses the model's default effort.
-effort = ""
+effort = "medium"
 # auto: Claude decides what is safe to run; anything it judges risky is
 # refused rather than asked about, since nobody is at a prompt.
 permission_mode = "auto"

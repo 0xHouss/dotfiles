@@ -53,6 +53,7 @@ Panel {
   function stateText() {
     if (phase === "idle" && muted) return strings.t("state.muted")
     if (phase === "idle") return strings.t("state.idle").arg(wakeLabel)
+    if (phase === "listening" && info.manual) return strings.t("state.manual")
     if (phase === "listening" && info.followUp) return strings.t("state.followUp")
     return strings.t("state." + phase)
   }

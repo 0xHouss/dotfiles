@@ -214,6 +214,11 @@ Decisions worth keeping:
   so trailing off or a quiet stretch doesn't add up to the end silence. Each
   request logs its length, speech time and why it ended, and the last five
   are kept in `$XDG_RUNTIME_DIR/houss-jarvis/captures/` to check a cut-off.
+- Press-to-talk (`jarvis talk`, AltGr + Space in `hypr/bindings.lua`): the
+  first call records with no wake word, VAD or end silence; the second sends.
+  `listen.talk_max_seconds` (300) sends a forgotten one. AltGr is bound as
+  `MOD5`: on this UK layout it is Level 3, not `Alt_R`, so Omarchy's Right
+  Alt dictation push-to-talk (`ALT + Alt_R`) doesn't fire with it.
 - Replies are spoken in the language Superwhisper transcribed the request in
   (`last.language`; for typed `ask`/`say`, its configured language):
   French uses `voice.voice_fr` (`ff_siwis`, Kokoro's only French voice),

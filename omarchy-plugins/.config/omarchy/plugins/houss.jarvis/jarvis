@@ -3,6 +3,8 @@
 
     jarvis daemon          run the assistant (the systemd unit runs this)
     jarvis listen          start listening now, as if the wake word was heard
+    jarvis talk            press-to-talk: record until `jarvis talk` again, ignoring
+                           silence (bound to AltGr+Space), then send
     jarvis stop            stop speaking and interrupt the current turn
     jarvis toggle          listen when idle, stop otherwise (for a keybinding)
     jarvis ask TEXT...     send typed text to Claude, the reply is spoken
@@ -37,7 +39,7 @@ VENV_PYTHON = os.path.join(DATA_DIR, "venv", "bin", "python")
 MODELS_DIR = os.path.join(DATA_DIR, "models")
 SESSION_FILE = os.path.join(STATE_DIR, "session-id")
 
-CONTROL_COMMANDS = {"listen", "stop", "toggle", "ask", "say", "new", "mute", "unmute", "toggle-mute", "status"}
+CONTROL_COMMANDS = {"listen", "talk", "stop", "toggle", "ask", "say", "new", "mute", "unmute", "toggle-mute", "status"}
 
 
 def load_config():
@@ -650,6 +652,7 @@ def daemon_main():
             self.cooldown_until = 0.0
             self.peaks = {}
             self.confirmation = None
+            self.manual = False
             self.thread = None
 
         @property
@@ -671,20 +674,22 @@ def daemon_main():
             elif not self.needed and self.proc and self.proc.poll() is None:
                 self.proc.terminate()
 
-        def begin(self, follow_up=False, preroll=True, confirmation=None):
+        def begin(self, follow_up=False, preroll=True, confirmation=None, manual=False):
             """Start capturing a request. With a pending `confirmation`, capture
-            silently: the chime and "listening" wait until it is confirmed."""
+            silently: the chime and "listening" wait until it is confirmed.
+            `manual` records until `finish()`, whatever the silence."""
             with lock:
                 self.capture = list(self.preroll) if preroll else []
                 self.confirmation = confirmation
+                self.manual = manual
                 self.speech_chunks = 0
                 self.speech_seconds = 0.0
                 self.silence = 0.0
                 self.elapsed = 0.0
                 self.limit = float(listen_cfg["follow_up"] if follow_up else listen_cfg["start_timeout"])
             vad.reset_states()
-            log.info("recording a request (%s)", "follow-up" if follow_up else
-                     "waiting for the wake check" if confirmation else "wake word or Talk")
+            log.info("recording a request (%s)", "press-to-talk" if manual else "follow-up" if follow_up
+                     else "waiting for the wake check" if confirmation else "wake word or Talk")
             if confirmation is None:
                 self.announce(follow_up)
             self.ensure()
@@ -699,7 +704,19 @@ def daemon_main():
                 self.elapsed = 0.0
             if not follow_up:
                 chime("start")
-            publish(state="listening", followUp=follow_up, error="")
+            publish(state="listening", followUp=follow_up, manual=self.manual, error="")
+
+        def finish(self):
+            """Send a press-to-talk recording now. False if there was none."""
+            with lock:
+                if self.capture is None or not self.manual:
+                    return False
+                audio, self.capture = np.concatenate(self.capture or [np.zeros(CHUNK, np.int16)]), None
+                self.manual = False
+            log.info("request recorded: %.1f s, ended by press-to-talk", len(audio) / RATE)
+            keep_capture(audio, "press-to-talk")
+            threading.Thread(target=transcribe_and_ask, args=(audio, None), daemon=True).start()
+            return True
 
         def cancel(self):
             with lock:
@@ -771,6 +788,12 @@ def daemon_main():
 
         def _listen(self, chunk):
             self.capture.append(chunk)
+            if self.manual:  # press-to-talk: only the second press, or the cap, ends it
+                self.elapsed += CHUNK_SECONDS
+                if self.elapsed >= float(listen_cfg.get("talk_max_seconds", 300)):
+                    log.info("press-to-talk hit the %s s limit", listen_cfg.get("talk_max_seconds", 300))
+                    self.finish()
+                return
             pending = self.confirmation
             if pending is not None and not pending.accepted:
                 return  # keep the audio, but don't time anything before the chime
@@ -904,7 +927,8 @@ def daemon_main():
         notify("Jarvis hit a problem", message)
         with lock:
             recorder.capture = None
-        publish(state="error", error=message, activity="", followUp=False)
+        recorder.manual = False
+        publish(state="error", error=message, activity="", followUp=False, manual=False)
         recorder.ensure()
 
     class Confirmation:
@@ -964,7 +988,7 @@ def daemon_main():
             confirmation.done.wait(timeout=15)
             if not confirmation.accepted:
                 return
-        publish(state="transcribing", followUp=False)
+        publish(state="transcribing", followUp=False, manual=False)
         chime("stop")
         started = time.monotonic()
         entry = {}
@@ -1013,6 +1037,12 @@ def daemon_main():
         if command == "status":
             with lock:
                 return {"ok": True, **status}
+        if command == "talk":
+            if recorder.finish():
+                return {"ok": True, "sent": True}
+            barge_in()
+            recorder.begin(preroll=False, manual=True)
+            return {"ok": True, "recording": True}
         if command == "listen" or (command == "toggle" and state in ("idle", "error")):
             barge_in()
             recorder.begin()
@@ -1022,7 +1052,8 @@ def daemon_main():
             with lock:
                 recorder.capture = None
                 recorder.confirmation = None
-            publish(state="idle", activity="", followUp=False)
+                recorder.manual = False
+            publish(state="idle", activity="", followUp=False, manual=False)
             recorder.ensure()
             return {"ok": True}
         if command == "ask":

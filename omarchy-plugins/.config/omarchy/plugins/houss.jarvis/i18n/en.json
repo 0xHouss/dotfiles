@@ -5,6 +5,7 @@
   "state.muted": "Wake word off",
   "state.listening": "Listening",
   "state.followUp": "Listening for a follow-up",
+  "state.manual": "Recording · AltGr+Space to send",
   "state.transcribing": "Transcribing",
   "state.thinking": "Thinking",
   "state.speaking": "Speaking",

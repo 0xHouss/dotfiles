@@ -86,6 +86,12 @@ it) are in the [houss.jarvis section of the package README](../../../../README.m
 to think is fine: it stops listening after 2.5 seconds of silence. After it
 answers, you have 6 seconds to follow up without the wake word.
 
+**Press-to-talk.** Press **AltGr + Space**, talk for as long as you like,
+pauses included, and press AltGr + Space again to send. Silence never ends
+it; after five minutes it is sent anyway. Pressing it while Jarvis is talking
+interrupts it and starts recording. The key is bound in
+`hypr/.config/hypr/bindings.lua` to `jarvis talk`.
+
 It is one long conversation, so it remembers what you said earlier. Claude
 works from `claude.cwd`, so that folder's CLAUDE.md and skills apply. It runs in auto mode: it does what it judges safe and refuses anything
 risky, because nobody is there to approve a prompt.
@@ -102,7 +108,8 @@ risky, because nobody is there to approve a prompt.
 
 | Command | What it does |
 |---|---|
-| `jarvis toggle` | Talk, or stop. The one to put on a key. |
+| `jarvis talk` | Press-to-talk: record until the next `jarvis talk`, then send (AltGr + Space) |
+| `jarvis toggle` | Talk, or stop (ends on silence, like the wake word) |
 | `jarvis listen` / `jarvis stop` | Start listening / stop speaking and interrupt Claude |
 | `jarvis ask TEXT` | Type a question instead of saying it; the answer is spoken |
 | `jarvis say TEXT` | Speak text without asking Claude |
@@ -112,7 +119,8 @@ risky, because nobody is there to approve a prompt.
 | `jarvis train [--reset]` | Teach it how you say "hey Claude" |
 | `jarvis status` | Its current state, as JSON |
 
-A key binding in `hypr/.config/hypr/bindings.lua`, for example:
+AltGr + Space is already bound to `jarvis talk`. Other keys go in
+`hypr/.config/hypr/bindings.lua`, for example:
 
 ```lua
 o.bind("SUPER + J", "Jarvis", "jarvis toggle")
@@ -157,6 +165,7 @@ sections, then restart the service. The ones you are most likely to touch:
 | `voice.voice_fr` | `ff_siwis` | French voice (Kokoro's only one) |
 | `voice.speed` | `1.2` | Speaking speed |
 | `listen.end_silence` | `2.5` | Seconds of silence that end what you are saying |
+| `listen.talk_max_seconds` | `300` | Longest a press-to-talk recording runs before it is sent anyway |
 | `listen.follow_up` | `6.0` | Seconds to follow up without the wake word; `0` turns it off |
 | `listen.chimes` | `true` | Start and stop sounds |
 | `claude.model` | `sonnet` | Claude model; empty uses your Claude Code default |
