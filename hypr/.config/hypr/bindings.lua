@@ -53,6 +53,11 @@ o.bind("SUPER + SHIFT + T", "T3 Code", {
 	focus = "^com\\.t3tools\\.T3Code$",
 })
 
+-- Jarvis press-to-talk: press to record, press again to send; silence never
+-- ends it. On a UK layout AltGr is Level 3 (MOD5), not Alt_R, so Omarchy's
+-- Right Alt dictation push-to-talk doesn't fire with it.
+o.bind("MOD5 + SPACE", "Jarvis press-to-talk", (os.getenv("HOME") or "") .. "/.local/bin/jarvis talk")
+
 hl.unbind("SUPER + O") -- Pop window out
 o.bind("SUPER + O", "Obsidian", { launch = "obsidian", focus = "^md\\.obsidian\\.Obsidian$" })
 
