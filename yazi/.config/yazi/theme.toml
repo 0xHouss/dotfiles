@@ -1,0 +1,4 @@
+[icon]
+prepend_exts = [
+	{ name = "excalidraw", text = "󰽉", fg = "#6965db" },
+]

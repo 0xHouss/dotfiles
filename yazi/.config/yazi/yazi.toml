@@ -4,3 +4,13 @@
 
 [mgr]
 show_hidden = false
+
+[opener]
+excalidraw = [
+	{ run = "gio open %s1", orphan = true, desc = "Open in Excalidraw" },
+]
+
+[open]
+prepend_rules = [
+	{ url = "*.excalidraw", use = [ "excalidraw", "edit" ] },
+]
