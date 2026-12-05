@@ -78,19 +78,6 @@ not follow the stow symlink, and even `omarchy-shell -q shell rescanPlugins`
 keeps serving the live bar widget's already-compiled code. A change takes
 effect at the next omarchy-shell restart.
 
-## `houss.tailscale`
-
-A clone of `omarchy.tailscale` whose only change is `accountLabel` in
-`Model.js`. Tailscale defaults a profile's nickname to the login it was
-created with, so one identity belonging to two tailnets produces two rows
-labelled identically in the panel's CONNECTIONS section. The label now falls
-back to the tailnet unless a nickname was actually customised.
-
-Omarchy 4.6.0 made the same fix upstream (a nickname equal to the login
-falls back to the tailnet), so since the 4.6.0 sync every code file is
-byte-identical to upstream and the fork changes nothing. It can be retired:
-enable `omarchy.tailscale` in its bar slot and remove this folder.
-
 ## `houss.bluetooth`
 
 A clone of `omarchy.bluetooth` that fixes turning Bluetooth back on, on this
