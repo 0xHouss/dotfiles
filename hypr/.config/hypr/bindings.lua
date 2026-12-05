@@ -34,9 +34,9 @@ o.bind("SUPER + B", "Browser", { launch = "zen-browser", focus = "Zen" })
 hl.unbind("SUPER + SHIFT + B")
 o.bind("SUPER + SHIFT + B", "Browser (private)", { omarchy = "browser --private" })
 
--- File managers: Yazi in a terminal, Nautilus for the GUI.
+-- File managers: Yazi in a terminal, Omarchy's file manager (Folio) for the GUI.
 o.bind("SUPER + E", "Yazi", { tui = "yazi" })
-o.bind("SUPER + SHIFT + E", "Nautilus", { launch = "nautilus --new-window" })
+o.bind("SUPER + SHIFT + E", "File manager", { omarchy = "files" })
 o.bind("SUPER + ALT + E", "Exercise answers", (os.getenv("HOME") or "") .. "/.local/bin/exo")
 
 -- Instant note replaces the editor on this key; the editor stays unbound.
