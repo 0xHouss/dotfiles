@@ -23,7 +23,9 @@ A clone of the first-party `omarchy.lock` plugin, created with
 `Service.qml` differs from upstream only by `armBlankTimer`, and `LockView.qml`
 only by the additions above plus the input field's `innerColor` and
 `radius: 8`. `FingerprintModel.js` is byte-identical to upstream (last synced
-with Omarchy 4.5.0) and must sit beside `Service.qml`, which imports it
+with Omarchy 4.6.0, which brought the wrong-password shake, the wallpaper
+decoded at the lock's size, the fingerprint resume after sleep and
+`publishSessionLocked`; upstream's new `armBlankTimer` logic was not taken) and must sit beside `Service.qml`, which imports it
 relatively. Upstream's `poster.sh` is not copied: `Service.qml` runs it from
 `$OMARCHY_PATH/shell/plugins/lock/`. The manifest drops upstream's
 `capabilities`, which only first-party plugins get; the clone inherits them
@@ -61,6 +63,11 @@ Last synced with Omarchy 4.5.0, which brought over:
 - the `omarchy.workspaces refresh` IPC target that the layout scripts call,
   relayed to the widget on every monitor's bar
 
+Then synced with Omarchy 4.6.0, which brought only in-process switching:
+`focusWorkspace` calls `Hyprland.dispatch` instead of running `hyprctl
+dispatch` through the bar. 4.6's other change, the per-monitor state file
+moving to `monitors/workspaces`, belongs to the numbering left out below.
+
 Deliberately not taken: 4.5's per-monitor numbering (blocks of ten per
 monitor, slots labelled 1-10, the `monitor-workspaces` state file, visiting
 "guest" workspaces, `o.workspaces.focus(slot, monitor)`). `hypr/hyprland.lua`
@@ -79,10 +86,10 @@ created with, so one identity belonging to two tailnets produces two rows
 labelled identically in the panel's CONNECTIONS section. The label now falls
 back to the tailnet unless a nickname was actually customised.
 
-Every other file is byte-identical to upstream (last synced with
-Omarchy 4.5.0), so an upstream change to them can be copied over as is.
-Upstream's `accountLabel` takes a translator argument since 4.5; the fork
-keeps it and only changes the fallback order.
+Omarchy 4.6.0 made the same fix upstream (a nickname equal to the login
+falls back to the tailnet), so since the 4.6.0 sync every code file is
+byte-identical to upstream and the fork changes nothing. It can be retired:
+enable `omarchy.tailscale` in its bar slot and remove this folder.
 
 ## `houss.bluetooth`
 
@@ -105,7 +112,10 @@ hides itself with no way back on (upstream basecamp/omarchy#7936).
   type-wide block set by anything else.
 
 `Model.js` is byte-identical to upstream, and `Panel.qml` differs from it only
-by the change above (last synced with Omarchy 4.5.0).
+by the change above (last synced with Omarchy 4.6.0). Since 4.6.0 upstream's
+`omarchy-bluetooth-power off` blocks only `hci*` too, and the stock panel
+toggles through `omarchy-bluetooth`; the fork keeps `bluetooth-power` for the
+missed power-up resync and the missing-adapter handling, which upstream lacks.
 
 ## `houss.menu`
 
@@ -144,7 +154,7 @@ To resync after an upgrade, copy upstream's
 `/usr/share/omarchy/shell/plugins/menu/` and put back the two changes above:
 `BarWidget.qml` and `MenuModel.js` are byte-identical to upstream, and the
 manifest differs only by id, name, author and `clonedFrom`. Last synced with
-Omarchy 4.5.0.
+Omarchy 4.6.0.
 
 ## `houss.jarvis`
 
