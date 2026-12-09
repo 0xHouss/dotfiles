@@ -1,0 +1,19 @@
+#!/bin/bash
+# gh: the real gh (/usr/bin/gh), run without the variables that tell it an AI
+# agent is calling it.
+#
+# Since 2.106, gh prints multi-line "hint: use gh event listen instead of
+# polling" notes on stderr whenever it sees an agent (CLAUDECODE, AI_AGENT,
+# CLAUDE_CODE_*, ...), and has no setting to turn them off. Agents then spend
+# tokens on them and filter them out of every call. In a normal terminal none of
+# these variables are set, so this changes nothing there.
+
+for name in $(compgen -e); do
+  case "$name" in
+    CLAUDECODE | CLAUDE_CODE* | AI_AGENT | CODEX_* | GEMINI_CLI | OPENCODE | AUGMENT_AGENT | COPILOT_CLI)
+      unset "$name"
+      ;;
+  esac
+done
+
+exec /usr/bin/gh "$@"

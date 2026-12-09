@@ -88,6 +88,10 @@ in both. Changes take effect for newly launched apps after
 
 **bin** — personal scripts stowed to `~/.local/bin`: `create-instant-note`
 (dated note in the Obsidian vault, bound to `SUPER+SHIFT+N`) and `yt-download`.
+`gh` shadows `/usr/bin/gh` (`~/.local/bin` comes first on `PATH`) to run it
+without the AI-agent variables that make it print "gh event listen" hints;
+agent shells never load `~/.config/bash`, so a shell function would not reach
+them.
 
 **applications** — `.desktop` entries for web apps, each launched through
 `omarchy-launch-webapp` with an icon from the sibling `icons/` folder. Entries
