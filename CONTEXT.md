@@ -98,6 +98,11 @@ them.
 here exist so apps appear in the launcher; the keybound ones are separately
 declared in `hypr/.config/hypr/bindings.lua`.
 
+**claude** — only `.claude/CLAUDE.md`, Claude Code's global instructions for
+every project. `~/.claude` itself is a real directory full of machine state
+(sessions, credentials, settings), so stow links this one file into it; keep
+everything else in `~/.claude` out of the package.
+
 **tmux**, **starship**, **user-dirs**, **hyprland-preview-share-picker** —
 single-file packages. The share-picker stylesheet path is relative to its own
 config file and reaches into the current Omarchy theme.
