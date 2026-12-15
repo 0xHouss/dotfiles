@@ -37,6 +37,8 @@ When the work depends on information you could get wrong by generating or rebuil
 
 Pick each subagent's model and reasoning level for its task: a stronger model for hard or wide work (a review, a design, a hard bug), a lighter one for searches and mechanical edits. The reasoning level is `high` for hard work and `medium` for the rest; those are the only two.
 
+A thread started with `t3_thread_launch` tells you when its first run ends, but not when a run you started with `t3_thread_send` ends. End each brief and each follow-up message by asking the thread to send its result to your thread with `t3_thread_send` when it finishes.
+
 ## Installing and configuring the laptop
 
 For every install (an app, a CLI, a language toolchain) and every settings or config change on 0xOmarchy, load the `omarchy` skill and do it the Omarchy way first: a curated installer, an `omarchy` command, or the skill's guide for that config. When Omarchy has none, take the skill's fallback and tell the user Omarchy had no way of its own.
