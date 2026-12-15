@@ -52,3 +52,7 @@ The user browses with Zen, which is built on Firefox, so check UI changes in Fir
 ## Secrets
 
 Check a secret file (a key, a token, a `.env`) by whether it exists, its size or line count, and whether its variable names are present (`grep -c '^NAME='`). Its values stay out of the output: never `cat` it, print it, or echo a variable that holds a secret.
+
+## Writing as the user
+
+Before writing anything posted under the user's name (GitHub comments and reviews, Discord, email, LinkedIn), read `~/Projects/life/voice.md` and write in the register it gives for that medium.
