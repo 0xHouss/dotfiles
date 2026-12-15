@@ -23,6 +23,8 @@ Commit subjects follow Conventional Commits (`feat:`, `fix(scope):`, `docs:`, `c
 
 Before pushing, run the checks the repo's CI runs (lint, typecheck, test, build) and confirm they pass.
 
+When your commits make a pull request's description wrong, update the parts that went stale in the same push.
+
 After a pull request is merged, switch to its base branch, pull, and delete the merged branch locally and on GitHub. Long-lived branches (`main`, `dev`) stay.
 
 ## Settling questions
