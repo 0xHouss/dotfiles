@@ -1,0 +1,27 @@
+#!/bin/bash
+# Reboot straight into Windows: set the UEFI one-shot BootNext to the
+# "Windows Boot Manager" entry, then reboot. The next boot skips the Limine
+# menu; the boot order is untouched, so the boot after that is Limine again.
+
+fail() {
+  notify-send "Reboot to Windows" "$1"
+  echo "reboot-to-windows: $1" >&2
+  exit 1
+}
+
+[[ -d /sys/firmware/efi ]] || fail "This machine did not boot in UEFI mode"
+
+# Find the entry by name: firmware can renumber entries, so no hardcoded 0000.
+entry=$(efibootmgr | awk '/^Boot[0-9A-Fa-f]{4}\*? +Windows Boot Manager/ { sub(/^Boot/, "", $1); sub(/\*$/, "", $1); print $1; exit }')
+[[ -n $entry ]] || fail "No Windows Boot Manager entry in the UEFI boot list"
+
+# Writing UEFI variables needs root. This often runs from the menu with no
+# terminal, so ask through polkit and tell the dialog why.
+cmd=(/usr/bin/efibootmgr --bootnext "$entry")
+omarchy-shell -q omarchy.polkit expect "${cmd[*]}" "Reboot to Windows needs to set the next boot entry" 2>/dev/null
+pkexec "${cmd[@]}" >/dev/null || fail "Could not set the next boot entry"
+
+# Confirm the firmware took it before rebooting.
+efibootmgr | grep -qi "^BootNext: $entry" || fail "BootNext did not stick; not rebooting"
+
+exec omarchy-system reboot
