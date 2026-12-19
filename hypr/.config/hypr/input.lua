@@ -6,7 +6,7 @@
 hl.config({
   input = {
     --   -- Use multiple keyboard layouts and switch between them with Left Alt + Right Alt.
-    -- kb_layout = "fr",
+    kb_layout = "gb,fr",
     --   kb_options = "compose:caps,shift:both_capslock_cancel,grp:alts_toggle",
     --
     -- Caps Lock as the compose key, both Shifts toggle Caps Lock: Omarchy's
