@@ -97,3 +97,12 @@ end
 o.window("^(zen)$", { workspace = "11" })
 o.window("^(vesktop)$", { workspace = "12" })
 o.window("^(chrome-music.youtube.com__-Default)$", { workspace = "13" })
+
+-- No titlebars on floating windows. Omarchy loads the omarchy-hyprland-titlebars
+-- plugin (hyprbars) from default/hypr/workspace-modes.lua and enables it when
+-- default.hypr.toggles loads, after the personal files above, so this has to come
+-- after that require. The guard covers the first load pass, before the plugin is
+-- in. Super + T or Super + drag still move and tile floating windows.
+if hl.plugin and hl.plugin.hyprbars then
+	hl.config({ plugin = { hyprbars = { enabled = false } } })
+end
