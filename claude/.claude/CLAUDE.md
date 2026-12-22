@@ -47,7 +47,9 @@ For every install (an app, a CLI, a language toolchain) and every settings or co
 
 The `playwright` MCP drives the user's own Chromium, with their logins: use it when they ask what page they're on or to act in their browser.
 
-The user browses with Zen, which is built on Firefox, so check UI changes in Firefox as well as Chromium. Firefox checks and other automated runs (screenshots, scroll or performance tests) use a headless Playwright script; read the Playwright notes in `~/Projects/life/fleet/machines/0xOmarchy.md` before writing one.
+Before driving any browser (the bridge, the headless MCP or a script: forms, file uploads, screenshots), read `~/Projects/life/fleet/machines/0xOmarchy/browser.md`. Area notes keep only what is specific to their site.
+
+The user browses with Zen, which is built on Firefox, so check UI changes in Firefox as well as Chromium. Firefox checks and other automated runs (screenshots, scroll or performance tests) use a headless Playwright script.
 
 ## Secrets
 
